@@ -1,0 +1,106 @@
+name: CloudEncode
+
+on:
+  workflow_dispatch:
+    inputs:
+      output_format:
+        description: Output container
+        required: true
+        type: choice
+        options:
+          - mkv
+          - mp4
+        default: mkv
+      retention_days:
+        description: Artifact retention period (days)
+        required: true
+        type: choice
+        options:
+          - '7'
+          - '14'
+          - '30'
+        default: '7'
+
+permissions:
+  contents: read
+
+jobs:
+  encode:
+    name: Encode HLS video
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      OUTPUT_FORMAT: ${{ inputs.output_format }}
+      # Optional repository Secret. Keep it out of repository files and logs.
+      CLOUDENCODE_HTTP_HEADERS: ${{ secrets.CLOUDENCODE_HTTP_HEADERS }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # The repository may contain only CloudEncode.zip plus this workflow.
+      # Extract the archive into the workspace without overwriting editable
+      # repository files such as input/video.m3u8 and config/encode.txt.
+      - name: Extract CloudEncode source archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/CloudEncode.zip"
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "CloudEncode.zip was not found in the repository root."
+            exit 1
+          fi
+          EXTRACT_DIR="$RUNNER_TEMP/cloudencode-archive"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+          SOURCE_DIR="$EXTRACT_DIR/CloudEncode"
+          if [[ ! -d "$SOURCE_DIR" ]]; then
+            echo "Invalid archive: expected a top-level CloudEncode/ directory."
+            exit 1
+          fi
+          for required in scripts/encode.sh input/video.m3u8 config/encode.txt; do
+            if [[ ! -f "$SOURCE_DIR/$required" ]]; then
+              echo "Invalid archive: missing CloudEncode/$required"
+              exit 1
+            fi
+          done
+          # Copy only files that are not already present in the repository.
+          # This lets the user edit the two configuration files directly on GitHub.
+          cp -an "$SOURCE_DIR/." "$GITHUB_WORKSPACE/"
+          chmod +x "$GITHUB_WORKSPACE/scripts/encode.sh"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3
+          ffmpeg -hide_banner -encoders | grep -E '[[:space:]]libx265([[:space:]]|$)'
+          ffprobe -version
+
+      - name: Run CloudEncode
+        shell: bash
+        run: ./scripts/encode.sh
+
+      - name: Upload encoded video
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudEncode-Output
+          path: output/encoded.*
+          if-no-files-found: warn
+          retention-days: ${{ fromJSON(inputs.retention_days || '7') }}
+          compression-level: 0
+
+      - name: Upload logs and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudEncode-Logs
+          path: |
+            logs/
+            reports/encoding-report.txt
+            reports/*.log
+            reports/*.json
+            reports/ffmpeg-progress.txt
+          if-no-files-found: warn
+          retention-days: ${{ fromJSON(inputs.retention_days || '7') }}
+          compression-level: 6
+          
